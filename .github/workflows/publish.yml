@@ -1,0 +1,61 @@
+name: Publish portable apps
+on:
+  push:
+    branches: ['publish/v*']
+
+permissions:
+  contents: write
+
+concurrency:
+  group: qq-float-release
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.event.created && !github.event.deleted
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+      - name: Verify signed manifest and both archives
+        id: verify
+        env:
+          VERIFY_KEY: 'VR7/7utZr6z9f8Fc535nnv3LATrUQG6GgNkybhK9a50='
+        run: |
+          node --input-type=module <<'NODE'
+          import { readFileSync, appendFileSync } from 'node:fs'
+          import { createHash, createPublicKey, verify } from 'node:crypto'
+          import assert from 'node:assert/strict'
+          const { payload, signature } = JSON.parse(readFileSync('latest.json', 'utf8'))
+          const x = Buffer.from(process.env.VERIFY_KEY, 'base64').toString('base64url')
+          const key = createPublicKey({ format: 'jwk', key: { kty: 'OKP', crv: 'Ed25519', x } })
+          assert.ok(verify(null, Buffer.from(payload), key, Buffer.from(signature, 'base64')))
+          const { version, assets } = JSON.parse(payload)
+          assert.match(version, /^\d+\.\d+\.\d+$/)
+          assert.equal(process.env.GITHUB_REF_NAME, 'publish/v' + version)
+          for (const file of ['qq-float-windows-x64.7z', 'qq-float-linux-x64.tar.xz']) {
+            const bytes = readFileSync(file)
+            assert.equal(bytes.length, assets[file].size)
+            assert.equal(createHash('sha256').update(bytes).digest('base64'), assets[file].sha256)
+          }
+          appendFileSync(process.env.GITHUB_OUTPUT, 'tag=v' + version + '\n')
+          NODE
+      - name: Publish verified release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.verify.outputs.tag }}
+        run: |
+          gh release create "$TAG" --target main --title "qq-float $TAG" \
+            --notes "Windows x64 请解压 7z，Linux x64 请解压 tar.xz。升级前请退出旧版，保留 config.json。" \
+            qq-float-windows-x64.7z qq-float-linux-x64.tar.xz latest.json
+      - name: Remove temporary delivery branch
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [[ "$GITHUB_REF_NAME" =~ ^publish/v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          gh api --method DELETE "repos/$GITHUB_REPOSITORY/git/refs/heads/$GITHUB_REF_NAME"
